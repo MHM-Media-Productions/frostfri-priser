@@ -1,0 +1,36 @@
+name: Priser
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+concurrency: priser
+permissions:
+  contents: write
+jobs:
+  saml:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hent de gemte dage
+        run: |
+          mkdir -p ud/v1
+          if git ls-remote --exit-code origin data >/dev/null; then
+            git fetch --depth 1 origin data
+            git archive FETCH_HEAD | tar -x -C ud
+          fi
+      - name: Saml priserne
+        id: saml
+        continue-on-error: true
+        env:
+          MONTA_CLIENT_ID: ${{ secrets.MONTA_CLIENT_ID }}
+          MONTA_CLIENT_SECRET: ${{ secrets.MONTA_CLIENT_SECRET }}
+        run: python3 saml.py ud
+      - name: Gem uden historik, så lageret ikke vokser
+        run: |
+          remote=$(git remote get-url origin); auth=$(git config --get http.https://github.com/.extraheader)
+          cd ud && ls v1/*.json >/dev/null && git init -q -b data && git add v1
+          git -c user.name="MHM Media Productions" -c user.email="noreply@users.noreply.github.com" commit -qm "Priser $(date -u +%FT%H:%MZ)"
+          git -c http.https://github.com/.extraheader="$auth" push -qf "$remote" data
+      - if: steps.saml.outcome == 'failure'
+        run: exit 1
