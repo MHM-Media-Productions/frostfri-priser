@@ -3,8 +3,9 @@
 Brug: python3 saml.py <mappe med dagsfiler>
 Kræver MONTA_CLIENT_ID og MONTA_CLIENT_SECRET i miljøet. De skrives aldrig ud.
 
-Filen: {"v": 1, "from": sek, "updated": sek, "ops": [selskab], "s": [[bredde, længde, selskab, nabo, ac, dc]]}
+Filen: {"v": 1, "from": sek, "updated": sek, "ops": [selskab], "s": [[bredde, længde, selskab, nabo, ac, dc, navn]]}
 nabo = 1, når et andet selskab har standere inden for 200 m. ac/dc = [[minut på døgnet, kr./kWh inkl. moms]], ét punkt pr. prisskift.
+navn = stedets navn eller adresse, tomt når det ikke kendes.
 """
 import collections, datetime, gzip, json, math, os, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
 from zoneinfo import ZoneInfo
@@ -41,6 +42,14 @@ def company(site):
     return text(((site.get("operator") or {}).get("afacAnOrganisation") or {}).get("name")).strip()
 
 
+def title(site):
+    """Stedets navn, ellers vejen."""
+    where = site.get("locationReference") or {}
+    where = ((where.get("locPointLocation") or where.get("locAreaLocation") or {}).get("locLocationExtensionG") or {}).get("FacilityLocation") or {}
+    lines = [text(x.get("text")) for x in (where.get("address") or {}).get("addressLine") or []]
+    return " ".join((text(site.get("name")) or next(filter(None, lines), "")).split())[:60]
+
+
 def with_tax(price):
     rate = price.get("taxRate") or 0.25
     return price["value"] if price.get("taxIncluded") is not False else price["value"] * (1 + (rate / 100 if rate > 1 else rate))
@@ -74,7 +83,7 @@ def monta_sites(pages, statuses, now):
                 known = status.get(point["externalIdentifier"][0]["identifier"]) or {}
                 rates = [p for r in known.get("energyRateUpdate") or [] for p in r.get("energyPrice") or []]
                 points.append((point["currentType"]["value"] == "dc", price_at(rates, now)))
-            yield company(site), spot["latitude"], spot["longitude"], points
+            yield company(site), spot["latitude"], spot["longitude"], points, title(site)
 
 
 def spirii_sites(answer, now):
@@ -87,13 +96,22 @@ def spirii_sites(answer, now):
             if not point: continue
             rates = [p for e in point.get("electricEnergy") or [] for r in e.get("energyRate") or [] for p in r.get("energyPrice") or []]
             points.append(((point.get("currentType") or {}).get("value") == "dc", price_at(rates, now)))
-        yield company(site), spot["latitude"], spot["longitude"], points
+        yield company(site), spot["latitude"], spot["longitude"], points, title(site)
+
+
+def titles(sites):
+    """Navnet på hvert sted. Er der flere navne på samme punkt, vinder det korteste."""
+    found = {}
+    for name, lat, lon, _, called in sites:
+        place = name, round(lat, 5), round(lon, 5)
+        if called and (place not in found or (len(called), called) < (len(found[place]), found[place])): found[place] = called
+    return found
 
 
 def merge(sites):
     """Ét sted pr. selskab og punkt. Er standerne uenige om prisen, står den ikke der."""
     places = collections.defaultdict(lambda: ([], []))
-    for name, lat, lon, points in sites:
+    for name, lat, lon, points, _ in sites:
         if not name or not (54.4 < lat < 57.9 and 7.9 < lon < 15.4): continue
         for is_fast, price in points: places[name, round(lat, 5), round(lon, 5)][is_fast].append(price)
     def one(prices):
@@ -120,7 +138,7 @@ def neighbours(places, others):
     return flagged
 
 
-def day_file(prices, flagged, now, old, previous):
+def day_file(prices, flagged, now, old, previous, called={}):
     """`old` er dagens fil fra før, `previous` gårsdagens."""
     stamp, minute = int(now.timestamp()), now.hour * 60 + now.minute
     def rows(file):
@@ -139,7 +157,8 @@ def day_file(prices, flagged, now, old, previous):
             if price and (not line or line[-1][1] != price): line.append([minute, price])
             lines.append(line)
         flag = int(place in flagged) if place in prices else before[place][3]
-        result.append([place[1], place[2], index[place[0]], flag, *lines])
+        known = before[place][6] if place in before and len(before[place]) > 6 else ""
+        result.append([place[1], place[2], index[place[0]], flag, *lines, called.get(place) or known])
     start = old["from"] if old else previous["updated"] if carried else stamp
     return {"v": 1, "from": start, "updated": stamp, "ops": names, "s": result}
 
@@ -170,7 +189,7 @@ def main(folder):
         path = folder / f"{day}.json"
         return json.loads(path.read_text()) if path.exists() else None
     today = now.date()
-    file = day_file(prices, flagged, now, read(today), read(today - datetime.timedelta(days=1)))
+    file = day_file(prices, flagged, now, read(today), read(today - datetime.timedelta(days=1)), titles(sites))
     (folder / f"{today}.json").write_text(json.dumps(file, ensure_ascii=False, separators=(",", ":")))
     for path in folder.glob("????-??-??.json"):
         if path.stem < str(today - datetime.timedelta(days=KEEP_DAYS)): path.unlink()
